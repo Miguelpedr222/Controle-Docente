@@ -1,0 +1,35 @@
+FISCALIZA DOCENTE — UNIG | V6.34.0 — Fichas únicas
+
+Alterações:
+- Fichas agrupadas por identidade de docente, independentemente de maiúsculas,
+  acentos, espaços e pontos de abreviação. Aplica a lista de aliases existente
+  e variantes reconhecidas na base fornecida. Nomes incertos ficam separados.
+- A ficha reúne os registros das diferentes grafias. A mesma fiscalização
+  vinculada à mesma ronda/sala não é contada duas vezes quando os demais
+  campos de identificação coincidem. Professores apenas escalados não geram ficha.
+- Sugestões de nomes e busca de professores normalizadas.
+- Em base já existente, a inicialização não executa as antigas rotinas de
+  reimportação, reescrita ou exclusão de registros. Geração normal de novas
+  rondas e aulas semanais continua. Exclusões de aulas semanais são respeitadas.
+- Mesmo IndexedDB, localStorage, endereço/scope do PWA e configuração Supabase.
+  Não há migração destrutiva nem sincronização automática nova.
+
+ANTES DE PUBLICAR:
+1. No tablet, com o app atual aberto, Configurações > Fazer backup. Guarde o
+   JSON atual fora do aplicativo. O backup antigo incluso no ZIP não é o atual.
+2. Publique os arquivos de aplicação na MESMA pasta do repositório que já serve
+   o tablet, substituindo os antigos. Use a raiz fiscaliza_v6 OU a pasta
+   supa_actual, que contém a mesma versão. Não publique backups JSON, arquivos
+   de instruções ou a pasta inteira aninhada. Não altere o endereço do aplicativo.
+3. Confirme no navegador: /sw.js?v=6.34.0 deve mostrar BUILD_VERSION = "6.34.0".
+4. Com internet, feche e reabra o aplicativo instalado. Se necessário, recarregue
+   a página no Chrome usando o mesmo endereço e reabra o app. Confirme V6.34.0.
+5. Confira histórico, rondas, aulas semanais e fichas. NÃO limpe dados do site,
+   não desinstale o app e não restaure backup antigo para atualizar.
+
+Validação: JavaScript verificado no Node. Inicialização simulada com a cópia
+fornecida (1153 aulas, 163 inspeções), comparando todos os registros originais,
+configurações e valores de localStorage simulados antes/depois: intactos.
+58 fichas únicas na base de teste. Testes de grafias, nomes distintos, registros
+em datas diferentes e duplicidade entre Ronda e Histórico aprovados.
+O tablet real e o Supabase remoto não foram acessados nem testados.

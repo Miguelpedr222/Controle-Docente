@@ -22,37 +22,26 @@ window.addEventListener('error',e=>console.error('Fiscaliza Docente:',e.error||e
 document.addEventListener('DOMContentLoaded',async()=>{
   try{
     bindNavigation();
-    const rebuildMarker=await db.get('settings','workbookRebuildV6131');
-    if(rebuildMarker?.done!==true){
-      // Importação completa V6.13.1: substitui escala e histórico locais uma única vez pela planilha atualizada.
-      await db.clearStore('schedule'); await db.clearStore('inspections');
-      await db.bulkPut('schedule', INITIAL_DATA.schedule.map(x=>({...x, roomChecks: normalizeRoomChecks(x)})));
-      for (const item of INITIAL_DATA.inspections) { const copy = {...item, source: item.source || 'Planilha de Controle Docente', imported: true}; delete copy.id; await db.add('inspections', copy); }
-      await db.put('settings',{key:'workbookRebuildV6131',done:true,at:new Date().toISOString(),scheduleCount:INITIAL_DATA.schedule.length,inspectionCount:INITIAL_DATA.inspections.length});
+    // A atualização das fichas não é uma migração de dados. Nunca reescreve
+    // rondas/inspeções existentes nem dispara as antigas limpezas destrutivas.
+    const [existingSchedule,existingInspections,existingSettings]=await Promise.all([
+      db.getAll('schedule'),db.getAll('inspections'),db.getAll('settings')
+    ]);
+    const isNewDatabase=!existingSchedule.length&&!existingInspections.length&&!existingSettings.length;
+    if(isNewDatabase){
+      await db.bulkPut('schedule', INITIAL_DATA.schedule.map(x=>({...x,roomChecks:normalizeRoomChecks(x)})));
+      for(const item of INITIAL_DATA.inspections){const copy={...item,source:item.source||'Planilha de Controle Docente',imported:true};delete copy.id;await db.add('inspections',copy);}
+      await db.seedIfEmpty(INITIAL_DATA);
+      await migrateLegacyRoomChecks();
+      await splitThreeRoomLessonRecords();
+      await db.put('settings',{key:'workbookRebuildV6131',done:true,at:new Date().toISOString(),scheduleCount:INITIAL_DATA.schedule.length,inspectionCount:INITIAL_DATA.inspections.length,preservedExistingData:false});
     }
-    await db.seedIfEmpty(INITIAL_DATA);
-    await syncScheduleMetadata();
-    await syncInspectionTeacherNames();
-    await reload();
-    await migrateLegacyRoomChecks();
-    await splitThreeRoomLessonRecords();
+    // Mantém a geração normal de aulas recorrentes e novas verificações de sala.
+    await ensureWeeklyOccurrences(todayISO());
     await reload();
     await ensureUnregisteredRooms(state.date);
     await reload();
     render();
-    setTimeout(async()=>{
-      try {
-        const marker=await db.get('settings','duplicateCleanupVersion');
-        if(marker?.version===10) return;
-        await cleanupDuplicateData();
-        await reload();
-        render();
-        toast('Base revisada: duplicidades removidas com segurança.');
-      } catch(err) {
-        console.error('Limpeza automática:',err);
-        toast('A limpeza automática não foi concluída. Seus dados foram preservados.','error');
-      }
-    },250);
   }catch(err){console.error(err);showError(err.message||'Falha ao iniciar o aplicativo.');}
 });
 
@@ -152,7 +141,30 @@ async function deleteRound(id){
   for(const i of related.filter(i=>String(i.scheduleId)===String(x.id)))if(i.id!=null)await db.remove('inspections',i.id); await db.remove('schedule',x.id); await db.put('settings',{key:'deletedScheduleIds',ids:[...ids]}); state.skippedRounds=state.skippedRounds.filter(k=>k!==roundKey(x));saveSkippedRounds();await reload();render();toast('Ronda excluída.');
 }
 
-function canonicalTeacher(name){if(!name)return name;return TEACHER_ALIASES[name]||name;}
+// Identidade de docente independente da grafia; nenhuma alteração no histórico.
+function normalizedTeacherName(value){return String(value??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('pt-BR').replace(/\./g,'').replace(/[\s\u200B-\u200D\uFEFF]+/g,' ').trim();}
+const extraTeacherAliases={
+  'Ana Clara V. Lima Cesar':'Ana Clara Lima Vianna Cesar',
+  'Carlindo De S. M. e S. FIlho':'Carlindo de Souza Machado e Silva Filho',
+  'Carlindo De Souza M e S. Filho':'Carlindo de Souza Machado e Silva Filho',
+  'Ethel Barbosa R. De Souza':'Ethel Barbosa Raunheitti de Souza',
+  'Marcos Vinicius Lemos':'Marcos Vinicius Vieira Lemos',
+  'Maria Angélica B. Svaiter':'Maria Angelica Barcellos Svaiter',
+  'Marina Santiago De M. Souza':'Marina Santiago de Mello Souza',
+  'Tereza Cristina M. Pinto':'Teresa Cristina Mendes Pinto'
+};
+const teacherDisplayNames=new Map();
+for(const name of INITIAL_DATA.teachers||[]){const key=normalizedTeacherName(name);if(key&&!teacherDisplayNames.has(key))teacherDisplayNames.set(key,name);}
+const teacherAliasKeys=new Map();
+for(const [alias,target] of Object.entries({...TEACHER_ALIASES,...extraTeacherAliases})){
+  const key=normalizedTeacherName(alias), dest=normalizedTeacherName(target);
+  teacherAliasKeys.set(key,dest);
+  if(!teacherDisplayNames.has(dest))teacherDisplayNames.set(dest,target);
+}
+function teacherIdentity(name){let key=normalizedTeacherName(name);const visited=new Set();while(teacherAliasKeys.has(key)&&!visited.has(key)){visited.add(key);const next=teacherAliasKeys.get(key);if(next===key)break;key=next;}return key;}
+function canonicalTeacher(name){if(!name)return name;return teacherDisplayNames.get(teacherIdentity(name))||String(name).trim().replace(/\s+/g,' ');}
+function splitTeacherNames(value){const names=new Map();for(const raw of String(value||'').split(/\s*[/;|,\n]\s*/)){const key=teacherIdentity(raw);if(key&&!names.has(key))names.set(key,canonicalTeacher(raw));}return [...names.values()];}
+function uniqueTeacherNames(names){const byKey=new Map();for(const value of names)for(const name of splitTeacherNames(value)){const key=teacherIdentity(name);if(!byKey.has(key))byKey.set(key,name);}return unique([...byKey.values()]);}
 async function syncInspectionTeacherNames(){const inspections=await db.getAll('inspections');const writes=[];for(const old of inspections){const next={...old};const a=canonicalTeacher(old.scheduledTeacher);const b=canonicalTeacher(old.presentTeacher);const c=canonicalTeacher(old.assignedName);if(a!==old.scheduledTeacher||b!==old.presentTeacher||c!==old.assignedName){if(old.scheduledTeacher!=null)next.scheduledTeacher=a;if(old.presentTeacher!=null)next.presentTeacher=b;if(old.assignedName!=null)next.assignedName=c;writes.push(next);}}if(writes.length)await db.bulkPut('inspections',writes)}
 function splitRooms(room){const raw=String(room||'').split(/\s+e\s+/i).map(v=>v.trim()).filter(Boolean);if(raw.length<=1)return raw.length?raw:['Sala não definida'];const first=raw[0];const m=first.match(/^(.*?)(\d+[A-Za-z]?)$/);const prefix=m?m[1]:'';return raw.map((part,i)=>i===0?part:(/^\d/.test(part)&&prefix?prefix+part:part));}
 function emptyRoomCheck(room){return {room,done:false,status:'',presentTeacher:'',presentRoom:'',checkedTime:'',realStart:'',realEnd:'',notes:'',followUpPending:false,followUpCheckedTime:'',followUpTeacher:'',followUpNotes:''};}
@@ -173,9 +185,8 @@ function roomStatusSummary(x){const statuses=roomProgress(x).checks.map(c=>c.sta
 function populateTeachers(){
   // A escala pode armazenar vários docentes no mesmo registro, separados por barra ou ponto e vírgula.
   // No campo Professor presente, cada docente deve aparecer como opção individual.
-  const splitTeacherNames=value=>String(value||'').split(/\s*\/\s*|\s*;\s*|\s*\|\s*|\s*\n\s*/).map(name=>canonicalTeacher(name.trim())).filter(Boolean);
-  const names=[...state.schedule.flatMap(x=>[...splitTeacherNames(x.scheduledTeacher),...splitTeacherNames(x.presentTeacher)]),...state.inspections.flatMap(x=>[...splitTeacherNames(x.scheduledTeacher),...splitTeacherNames(x.presentTeacher),...splitTeacherNames(x.assignedName)]),...INITIAL_DATA.schedule.flatMap(x=>splitTeacherNames(x.scheduledTeacher))];
-  $('#teacherList').innerHTML=[...unique(names).map(n=>`<option value="${esc(n)}"></option>`),'<option value="Professor não identificado"></option>'].join('');
+  const names=uniqueTeacherNames([...state.schedule.flatMap(x=>[x.scheduledTeacher,x.presentTeacher,...(x.roomChecks||[]).map(c=>c.presentTeacher)]),...state.inspections.flatMap(x=>[x.scheduledTeacher,x.presentTeacher,x.assignedName]),...INITIAL_DATA.schedule.map(x=>x.scheduledTeacher)]);
+  $('#teacherList').innerHTML=[...names.filter(n=>teacherIdentity(n)!==teacherIdentity('Professor não identificado')).map(n=>`<option value="${esc(n)}"></option>`),'<option value="Professor não identificado"></option>'].join('');
 }
 function render(){try{$('#todayText').textContent=new Date().toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'});const fn={dashboard:dashboard,ronda:ronda,escala:escala,historico:historico,professores:professores,ficha:ficha,salas:salas,relatorios:relatorios,config:config}[state.view];$('#view').innerHTML=fn();if(state.view==='config')updateCloudStatus();}catch(err){console.error(err);showError('Não foi possível renderizar esta tela.');}}
 let liveClockTimer=setInterval(()=>{if(state.view==='ronda'||state.view==='dashboard')render();},30000);
@@ -242,12 +253,14 @@ function dashboard(){
 }
 function teacherAnalytics(){
   const rowsByName=new Map();
-  const splitNames=value=>[...new Set(String(value||'').split(/\s*\/\s*|\s*;\s*|\s*\|\s*|\s*,\s*|\s*\n\s*/).map(v=>canonicalTeacher(v.trim())).filter(Boolean))];
   const norm=v=>String(v??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[–—−]/g,'-').toLowerCase().replace(/\s+/g,' ').trim();
   const addPresent=(value,row)=>{
-    for(const name of splitNames(value)){
-      if(!rowsByName.has(name))rowsByName.set(name,[]);
-      rowsByName.get(name).push({...row,teacherFicha:name});
+    for(const name of splitTeacherNames(value)){
+      const key=teacherIdentity(name);
+      if(!key||key===teacherIdentity('Professor não identificado'))continue;
+      if(!rowsByName.has(key))rowsByName.set(key,{name,rows:[]});
+      const group=rowsByName.get(key);
+      group.rows.push({...row,teacherFicha:group.name});
     }
   };
   // A ficha pertence somente ao docente efetivamente identificado no campo Professor presente.
@@ -263,13 +276,13 @@ function teacherAnalytics(){
       addPresent(row.presentTeacher,row);
     }
   }
-  return [...rowsByName.entries()].map(([name,all])=>{
+  return [...rowsByName.entries()].map(([identity,{name,rows:all}])=>{
     const seen=new Map();
     for(const x of all){
       if(!x?.status)continue;
       // Mesma fiscalização pode existir na tabela de ronda e em inspeções sincronizadas.
       // A chave estável de ronda/sala evita contar a duplicata duas vezes; sem ID, usa campos funcionais.
-      const key=[x.scheduleId||x.id||'',x.date||'',norm(x.presentTeacher),norm(x.status),norm(x.presentRoom||x.plannedRoom),norm(x.checkedTime),norm(x.subject),norm(x.notes)].join('|');
+      const key=JSON.stringify([x.scheduleId||x.id||'',x.date||'',identity,norm(x.status),norm(x.plannedRoom||x.presentRoom),norm(x.presentRoom||x.plannedRoom),norm(x.checkedTime),x.scheduleId?'':norm(x.subject),norm(x.notes)]);
       if(!seen.has(key))seen.set(key,x);
       else { const old=seen.get(key); seen.set(key,{...old,...x,notes:old.notes||x.notes,checkedTime:old.checkedTime||x.checkedTime}); }
     }
@@ -280,10 +293,10 @@ function teacherAnalytics(){
     const late=done.filter(x=>x.status==='Atraso').length;
     const absences=done.filter(x=>['Falta','Professor não localizado'].includes(x.status)||String(x.status).toLowerCase().includes('ausente')).length;
     const rate=done.length?Math.round(present/done.length*100):0;
-    return {name,rows,done,occurrences,present,late,absences,rate};
+    return {name,identity,rows,done,occurrences,present,late,absences,rate};
   }).sort((a,b)=>a.name.localeCompare(b.name,'pt-BR'));
 }
-function teacherRows(name){return teacherAnalytics().find(x=>x.name===name)?.rows||[];}
+function teacherRows(name){return teacherAnalytics().find(x=>x.identity===teacherIdentity(name))?.rows||[];}
 function teacherStatus(a){
   if(!a || a.done.length===0) return {label:'Sem registros',className:'monitor',reason:'Ainda não há nenhuma situação fiscalizada registrada para este professor. Isso não representa uma avaliação negativa.'};
   if(a.absences>0) return {label:'Atenção — faltas registradas',className:'attention',reason:`Há ${a.absences} registro(s) de falta ou professor não localizado. É necessário verificar as ocorrências.`};
@@ -294,7 +307,7 @@ function teacherStatus(a){
   return {label:'Acompanhamento',className:'watch',reason:'Há situações registradas, mas ainda não há presenças suficientes para classificar o desempenho como bom.'};
 }
 function ficha(){
-  const name=state.selectedTeacher; const analytics=teacherAnalytics().find(x=>x.name===name);
+  const analytics=teacherAnalytics().find(x=>x.identity===teacherIdentity(state.selectedTeacher)); const name=analytics?.name||state.selectedTeacher;
   if(!analytics) return `${pageHead('Ficha do professor','A ficha é criada somente quando o docente está identificado no campo “Professor presente”.',`<button class="btn ghost" data-back-professores>← Voltar aos professores</button>`)}<div class="empty card">Nenhum registro de professor presente encontrado. Registros em que o docente aparece apenas como escalado não geram ficha.</div>`;
   const s=teacherStatus(analytics), rows=analytics.rows;
   const byStatus=unique(rows.map(x=>x.status)).map(status=>[status,rows.filter(x=>x.status===status).length]);
@@ -379,7 +392,7 @@ function professores(){
   const analytics=teacherAnalytics();
   return `${pageHead('Professores','Cada docente possui uma ficha automática baseada nas fiscalizações registradas.',`<input class="control" id="teacherSearch" placeholder="Buscar professor...">`)}
   <section class="metrics">${metric('Docentes',analytics.length,'com histórico fiscalizado')}${metric('Regularidade alta',analytics.filter(x=>teacherStatus(x).className==='good').length,'indicador automático')}${metric('Acompanhamento',analytics.filter(x=>['watch','attention'].includes(teacherStatus(x).className)).length,'merecem consulta')}${metric('Registros',state.schedule.filter(x=>x.status).length,'fiscalizações')}</section>
-  <div class="list-cards" id="teacherCards">${analytics.length?analytics.map(x=>{const s=teacherStatus(x);return `<button class="teacher-card teacher-card-btn" data-teacher="${esc(x.name)}" data-name="${esc(x.name.toLowerCase())}"><div class="teacher-card-main"><strong>${esc(x.name)}</strong><small>${x.done.length} situação(ões) registrada(s) • ${x.occurrences} ocorrência(s)</small></div><span class="profile-status mini ${s.className}">${s.label}</span><span class="teacher-arrow">→</span></button>`}).join(''):`<div class="empty card">Nenhum professor cadastrado na escala.</div>`}</div>`;
+  <div class="list-cards" id="teacherCards">${analytics.length?analytics.map(x=>{const s=teacherStatus(x);return `<button class="teacher-card teacher-card-btn" data-teacher="${esc(x.name)}" data-name="${esc(normalizedTeacherName(x.name))}"><div class="teacher-card-main"><strong>${esc(x.name)}</strong><small>${x.done.length} situação(ões) registrada(s) • ${x.occurrences} ocorrência(s)</small></div><span class="profile-status mini ${s.className}">${s.label}</span><span class="teacher-arrow">→</span></button>`}).join(''):`<div class="empty card">Nenhum professor cadastrado na escala.</div>`}</div>`;
 }
 function salas(){const rooms=unique(state.schedule.map(x=>x.room));return `${pageHead('Salas','Mapa operacional das salas que aparecem na escala docente.') }<div class="room-grid">${rooms.map(r=>{const count=state.schedule.filter(x=>x.room===r).length;return `<article class="room-card"><div class="room-name">${esc(r)}</div><div class="room-subject">${count} registros na base</div><span class="badge other">Bloco K • Medicina</span></article>`}).join('')}</div>`}
 function rondaReportRowsForPeriod(matches){
@@ -431,11 +444,11 @@ function relatorios(){
  <details class="monthly-report-details" open><summary>Relatório mensal completo <span class="muted">${fmtMonth(month)}</span></summary><div class="report-layout"><section class="card panel"><div class="panel-head"><h2>Resumo do mês</h2></div><div class="monthly-report-tools"><input class="control" type="month" id="reportMonth" value="${month}"><button class="btn primary" id="generatePdf">Gerar PDF mensal</button></div><div class="kpi"><span>Total de fiscalizações registradas</span><strong>${occurrences.length}</strong></div><div class="kpi"><span>Professores identificados fiscalizados</span><strong>${teachers.length}</strong></div><div class="kpi"><span>Professor não identificado</span><strong>${counts['Professor não identificado']||0}</strong></div><div class="kpi"><span>Sala vazia</span><strong>${counts['Sala vazia']||0}</strong></div>${Object.entries(counts).sort((a,b)=>b[1]-a[1]).map(([n,v])=>`<div class="kpi"><span>${esc(n)}</span><strong>${v}</strong></div>`).join('')||'<div class="empty">Nenhuma fiscalização com situação registrada no período selecionado.</div>'}</section><section class="card panel"><div class="panel-head"><h2>Prévia dos registros</h2><span class="muted">${fmtMonth(month)}</span></div>${occurrences.length?`<div class="monthly-record-cards">${occurrences.map((x,i)=>`<article class="monthly-record-card"><div class="monthly-record-card-head"><div><span class="record-index">REGISTRO ${String(i+1).padStart(2,'0')}</span><h3>${esc(x.subject||'Disciplina não informada')}</h3><p>${fmtDate(x.date)}${x.day?' · '+esc(x.day):''} · ${esc(x.period||'Período não informado')}</p></div><div class="record-status">${badge(x.status||'Sem situação')}</div></div><div class="monthly-record-fields"><div><span>Horário da aula</span><strong>${esc(x.start&&x.end?x.start+'–'+x.end:(x.plannedTime||'—'))}</strong>${x.realStart||x.realEnd?`<small>Real: ${esc(x.realStart||'—')}${x.realEnd?'–'+esc(x.realEnd):''}</small>`:''}</div><div><span>Horário fiscal</span><strong>${esc(x.checkedTime||'Não informado')}</strong></div><div><span>Professor escalado</span><strong>${esc(x.scheduledTeacher||x.assignedName||'—')}</strong></div><div><span>Professor presente</span><strong>${esc(x.presentTeacher||'—')}</strong></div><div><span>Sala prevista</span><strong>${esc(x.plannedRoom||x.room||'—')}</strong></div><div><span>Sala fiscalizada</span><strong>${esc(x.presentRoom||x.room||x.plannedRoom||'—')}</strong></div></div><div class="monthly-record-notes"><span>Observações</span><p>${esc(x.notes||'Nenhuma observação registrada.')}</p></div></article>`).join('')}</div>`:'<div class="empty">Nenhuma fiscalização com situação registrada no período.</div>'}</section></div></details>`;
 }
 
-function config(){return `${pageHead('Configurações','Preferências, segurança dos dados e atualização do aplicativo.') }<div class="dashboard-grid"><section class="card panel"><div class="panel-head"><h2>Identificação</h2></div><label class="muted">Responsável<input class="control" style="width:100%;margin-top:6px" id="cfgResponsible" value="${esc(state.settings.responsible||APP_META.responsible)}"></label><br><button class="btn primary" id="saveConfig">Salvar alterações</button></section><section class="card panel"><div class="panel-head"><h2>Dados</h2></div><p class="muted">O aplicativo usa IndexedDB no navegador para manter os registros neste dispositivo.</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" id="backupBtn">Fazer backup</button><label class="btn ghost">Restaurar backup<input type="file" id="restoreFile" accept="application/json" hidden></label></div></section><section class="card panel"><div class="panel-head"><h2>Backup na nuvem — Supabase</h2></div><p class="muted">Os registros continuam neste dispositivo até você entrar e sincronizar. A sincronização envia os dados locais e baixa somente registros ausentes; não apaga registros na nuvem.</p><div id="cloudStatus" class="muted" style="margin:8px 0">Verificando sessão...</div><div id="cloudLoginFields"><label class="muted">E-mail do Supabase<input class="control" style="width:100%;margin-top:6px" type="email" id="cloudEmail" autocomplete="username" placeholder="seu e-mail"></label><br><label class="muted">Senha<input class="control" style="width:100%;margin-top:6px" type="password" id="cloudPassword" autocomplete="current-password" placeholder="Senha do usuário Supabase"></label><br><button class="btn primary" id="cloudLogin">Entrar no Supabase</button></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn primary" id="cloudSync">Sincronizar agora</button><button class="btn ghost" id="cloudLogout">Sair da conta</button></div><small class="muted">Importante: mantenha backups locais. Se houver conflito na mesma chave, a cópia local prevalece nesta versão.</small></section><section class="card panel"><div class="panel-head"><h2>Atualizações</h2><span id="updateStatus" class="muted">Versão atual: V6.32.0</span></div><p class="muted">Verifique se existe uma nova versão publicada e atualize sem apagar seus registros locais.</p><button class="btn primary" id="checkUpdate">Verificar atualização</button></section></section></div>`}
+function config(){return `${pageHead('Configurações','Preferências, segurança dos dados e atualização do aplicativo.') }<div class="dashboard-grid"><section class="card panel"><div class="panel-head"><h2>Identificação</h2></div><label class="muted">Responsável<input class="control" style="width:100%;margin-top:6px" id="cfgResponsible" value="${esc(state.settings.responsible||APP_META.responsible)}"></label><br><button class="btn primary" id="saveConfig">Salvar alterações</button></section><section class="card panel"><div class="panel-head"><h2>Dados</h2></div><p class="muted">O aplicativo usa IndexedDB no navegador para manter os registros neste dispositivo.</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" id="backupBtn">Fazer backup</button><label class="btn ghost">Restaurar backup<input type="file" id="restoreFile" accept="application/json" hidden></label></div></section><section class="card panel"><div class="panel-head"><h2>Backup na nuvem — Supabase</h2></div><p class="muted">Os registros continuam neste dispositivo até você entrar e sincronizar. A sincronização envia os dados locais e baixa somente registros ausentes; não apaga registros na nuvem.</p><div id="cloudStatus" class="muted" style="margin:8px 0">Verificando sessão...</div><div id="cloudLoginFields"><label class="muted">E-mail do Supabase<input class="control" style="width:100%;margin-top:6px" type="email" id="cloudEmail" autocomplete="username" placeholder="seu e-mail"></label><br><label class="muted">Senha<input class="control" style="width:100%;margin-top:6px" type="password" id="cloudPassword" autocomplete="current-password" placeholder="Senha do usuário Supabase"></label><br><button class="btn primary" id="cloudLogin">Entrar no Supabase</button></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn primary" id="cloudSync">Sincronizar agora</button><button class="btn ghost" id="cloudLogout">Sair da conta</button></div><small class="muted">Importante: mantenha backups locais. Se houver conflito na mesma chave, a cópia local prevalece nesta versão.</small></section><section class="card panel"><div class="panel-head"><h2>Atualizações</h2><span id="updateStatus" class="muted">Versão atual: V6.34.0</span></div><p class="muted">Verifique se existe uma nova versão publicada e atualize sem apagar seus registros locais.</p><button class="btn primary" id="checkUpdate">Verificar atualização</button></section></section></div>`}
 
 // Delegação de eventos da tela atual: não é necessário reanexar listeners após cada renderização.
 document.addEventListener('change',async e=>{if(e.target.classList.contains('fTeacherEntry')&&e.target.value.trim()==='Professor não identificado'){const status=$('#fStatus');if(status)status.value='Professor não identificado';const notes=$('#fNotes');if(notes&&!notes.value.trim())notes.value='Professor não identificado; registro mantido somente por sala e horário, sem vínculo com docente.';}if(e.target.id==='fStatus'&&e.target.value==='Professor não identificado'){const teacher=$('#fTeacher');if(teacher)teacher.value='';const extras=$('#extraTeachers');if(extras)extras.innerHTML='';const notes=$('#fNotes');if(notes&&!notes.value.trim())notes.value='Professor já estava ministrando a aula quando a fiscalização chegou; não foi possível identificar o nome. Este registro não será vinculado à ficha de nenhum professor.';}if(e.target.id==='fTargetRoom'){const id=$('#inspectionId')?.value;const x=state.schedule.find(r=>String(r.id)===String(id));if(x){const c=roomProgress(x).checks.find(c=>c.room===e.target.value);if(c){$('#fStatus').value=c.status||'';const savedTeachers=String(c.presentTeacher||'').split(/\s*\/\s*|\s*;\s*|\s*\|\s*|\s*\n\s*/).map(v=>v.trim()).filter(Boolean);$('#fTeacher').value=savedTeachers[0]||'';$('#extraTeachers').innerHTML='';savedTeachers.slice(1).forEach(name=>{const wrap=$('#extraTeachers');const row=document.createElement('div');row.className='extra-teacher-row';row.style.cssText='display:flex;gap:6px;align-items:end;margin-top:6px';const label=document.createElement('label');label.style.flex='1';label.textContent='Outro professor presente';const input=document.createElement('input');input.className='control fTeacherEntry';input.setAttribute('list','teacherList');input.setAttribute('autocomplete','off');input.value=name;input.placeholder='Nome do professor';label.appendChild(input);const remove=document.createElement('button');remove.type='button';remove.className='btn ghost small danger';remove.textContent='Remover';remove.addEventListener('click',()=>row.remove());row.append(label,remove);wrap.appendChild(row);});$('#fRoom').value=c.presentRoom||c.room||'';$('#fChecked').value=c.checkedTime||'';$('#fStart').value=c.realStart||'';$('#fEnd').value=c.realEnd||'';$('#fNotes').value=c.notes||'';}}return;}if(e.target.id==='rondaDate'||e.target.id==='scaleDate'){state.date=e.target.value;await ensureUnregisteredRooms(state.date);await reload();render()}if(e.target.id==='historyMonth'){state.historyMonth=e.target.value;render()}if(e.target.id==='historyStatus'){state.historyStatus=e.target.value;render()}if(e.target.id==='reportMonth'){state.date=e.target.value+'-01';render()}if(e.target.id==='dailyReportDate'){state.date=e.target.value||todayISO();render()}if(e.target.id==='dailyStatusFilter'){state.dailyFilter=e.target.value;render()}if(e.target.id==='restoreFile'){await restoreBackup(e.target.files?.[0])}});
-document.addEventListener('input',e=>{if(e.target.id==='scaleSearch'){state.search=e.target.value;render()}if(e.target.id==='teacherSearch'){$$('#teacherCards .teacher-card').forEach(c=>c.style.display=c.dataset.name.includes(e.target.value.toLowerCase())?'':'none')}if(e.target.id==='historySearch'){const q=e.target.value.toLocaleLowerCase('pt-BR');$$('[data-history-record]').forEach(card=>card.style.display=card.dataset.searchText.includes(q)?'':'none');const visible=$$('[data-history-record]').filter(card=>card.style.display!=='none').length;const empty=$('.history-search-empty');if(empty)empty.style.display=visible?'none':'';}if(e.target.id==='dailyTeacherSearch'){state.dailySearch=e.target.value;render();const input=$('#dailyTeacherSearch');if(input){input.focus();input.setSelectionRange(input.value.length,input.value.length)} } });
+document.addEventListener('input',e=>{if(e.target.id==='scaleSearch'){state.search=e.target.value;render()}if(e.target.id==='teacherSearch'){$$('#teacherCards .teacher-card').forEach(c=>c.style.display=c.dataset.name.includes(normalizedTeacherName(e.target.value))?'':'none')}if(e.target.id==='historySearch'){const q=e.target.value.toLocaleLowerCase('pt-BR');$$('[data-history-record]').forEach(card=>card.style.display=card.dataset.searchText.includes(q)?'':'none');const visible=$$('[data-history-record]').filter(card=>card.style.display!=='none').length;const empty=$('.history-search-empty');if(empty)empty.style.display=visible?'none':'';}if(e.target.id==='dailyTeacherSearch'){state.dailySearch=e.target.value;render();const input=$('#dailyTeacherSearch');if(input){input.focus();input.setSelectionRange(input.value.length,input.value.length)} } });
 document.addEventListener('click',async e=>{if(e.target.closest('[data-new-class]')){openNewClass()}if(e.target.id==='exportHistory'){exportHistory()}if(e.target.id==='exportCsv'){exportCSV()}if(e.target.id==='generatePdf'){generateMonthlyPdf()}if(e.target.id==='generateDailyPdf'){generateDailyPdf()}if(e.target.id==='showDailyLate'){state.dailyFilter='late';render()}const statusChip=e.target.closest('[data-status-chip]');if(statusChip){state.dailyFilter='status:'+statusChip.dataset.statusChip;render()}if(e.target.id==='clearDailySearch'){state.dailySearch='';state.dailyFilter='all';render()} if(e.target.id==='saveConfig'){await saveConfig()}if(e.target.id==='cloudLogin'){await cloudLogin()}if(e.target.id==='cloudSync'){await cloudSyncNow()}if(e.target.id==='cloudLogout'){await cloudLogout()}if(e.target.id==='backupBtn'){await backup()}if(e.target.id==='checkUpdate'){await checkForUpdate()}const edit=e.target.closest('[data-edit-history]');if(edit){await editHistory(edit.dataset.editHistory)}const del=e.target.closest('[data-delete-history]');if(del){await deleteHistory(del.dataset.deleteHistory,del.dataset.deleteHistoryInspection)}const delRound=e.target.closest('[data-delete-round]');if(delRound){await deleteRound(delRound.dataset.deleteRound)}});
 
 async function openInspection(id,mode='normal',roomHint=''){const x=state.schedule.find(r=>String(r.id)===String(id));if(!x)return;const p=roomProgress(x);const eligible=mode==='followup'?p.followUps:p.pending;const options=(roomHint?eligible.filter(c=>c.room===roomHint):eligible);const list=options.length?options:eligible.length?eligible:p.checks;$('#inspectionId').value=x.id;$('#dialogSchedule').innerHTML=`<strong>${esc(x.start||'--:--')} — ${esc(x.end||'--:--')}</strong><small>${esc(x.period||'')}<br>${esc(x.scheduledTeacher||'Professor não informado')}<br>${esc((x.subject||'').replace(/\n/g,' • '))}</small><div class="room-progress-note">${p.done}/${p.total} sala(s) fiscalizada(s)${p.pending.length?` • falta(m): ${p.pending.map(c=>esc(c.room)).join(', ')}`:''}${p.followUps.length?` • retorno(s): ${p.followUps.map(c=>esc(c.room)).join(', ')}`:''}</div>`;$('#fTargetRoom').innerHTML=list.map(c=>`<option value="${esc(c.room)}">${esc(c.room)}${c.followUpPending?' — RETORNO':''}</option>`).join('');$('#fTargetRoom').value=roomHint&&list.some(c=>c.room===roomHint)?roomHint:list[0]?.room||'';$('#fTargetRoom').disabled=list.length<=1;const c=list[0]||emptyRoomCheck(x.room);$('#fStatus').value=c.status||'';const savedTeachers=String(c.presentTeacher||'').split(/\s*\/\s*|\s*;\s*|\s*\|\s*|\s*\n\s*/).map(v=>v.trim()).filter(Boolean);$('#fTeacher').value=savedTeachers[0]||'';$('#extraTeachers').innerHTML='';savedTeachers.slice(1).forEach(name=>{const wrap=$('#extraTeachers');const row=document.createElement('div');row.className='extra-teacher-row';row.style.cssText='display:flex;gap:6px;align-items:end;margin-top:6px';const label=document.createElement('label');label.style.flex='1';label.textContent='Outro professor presente';const input=document.createElement('input');input.className='control fTeacherEntry';input.setAttribute('list','teacherList');input.setAttribute('autocomplete','off');input.value=name;input.placeholder='Nome do professor';label.appendChild(input);const remove=document.createElement('button');remove.type='button';remove.className='btn ghost small danger';remove.textContent='Remover';remove.addEventListener('click',()=>row.remove());row.append(label,remove);wrap.appendChild(row);});$('#fRoom').value=c.presentRoom||c.room||'';$('#fChecked').value=c.checkedTime||'';$('#fStart').value=c.realStart||'';$('#fEnd').value=c.realEnd||'';$('#fNotes').value=c.notes||'';$('#inspectionDialog').dataset.mode=mode;$('#inspectionDialog').dataset.room=roomHint||c.room||'';const manual=$('#concludeFollowupDialog');if(manual){manual.hidden=mode!=='followup';manual.dataset.scheduleId=x.id;manual.dataset.room=roomHint||c.room||'';}$('#inspectionDialog').showModal()}
@@ -459,12 +472,47 @@ async function concludeFollowUp(scheduleId, room){
   await reload();render();toast('Ronda concluída. A ocorrência foi mantida como registrada.');
 }
 
-async function saveInspection(e){e.preventDefault();const id=$('#inspectionId').value;const x=state.schedule.find(r=>String(r.id)===String(id));if(!x)return;const dlg=$('#inspectionDialog');const mode=dlg.dataset.mode||'normal';const room=$('#fTargetRoom').value;const p=roomProgress(x);const checks=p.checks.map(c=>({...c}));const idx=checks.findIndex(c=>c.room===room);if(idx<0){toast('Sala não encontrada.','error');return;}const previous=checks[idx];let status=$('#fStatus').value;const teacherNames=[...document.querySelectorAll('.fTeacherEntry')].map(el=>el.value.trim()).filter(Boolean);const selectedTeacher=teacherNames.join(' / ');if(teacherNames.includes('Professor não identificado'))status='Professor não identificado';const nowIso=new Date().toISOString();if(!status){toast('Selecione a situação da sala.','error');return;}const unidentified=status==='Professor não identificado'||teacherNames.includes('Professor não identificado');if(unidentified)status='Professor não identificado';const emptyRoom=status==='Sala vazia';const check={...previous,room,done:true,status,presentTeacher:(unidentified||emptyRoom)?'':selectedTeacher,presentRoom:$('#fRoom').value.trim()||room,checkedTime:$('#fChecked').value,realStart:$('#fStart').value,realEnd:$('#fEnd').value,notes:$('#fNotes').value.trim(),excludeFromTeacherFicha:unidentified||emptyRoom,followUpPending:status==='Atraso'&&!unidentified&&!emptyRoom&&!($('#fTeacher').value.trim())?true:false,followUpCheckedTime:previous.followUpCheckedTime||'',followUpTeacher:previous.followUpTeacher||'',followUpNotes:previous.followUpNotes||''};if(mode==='followup'){check.followUpPending=!String(check.presentTeacher||'').trim();check.followUpCheckedTime=check.presentTeacher?($('#fChecked').value||deviceTime()):'';check.followUpTeacher=$('#fTeacher').value.trim();check.followUpNotes=$('#fNotes').value.trim();check.initialStatus=previous.initialStatus||previous.status||'Atraso';check.initialCheckedTime=previous.initialCheckedTime||previous.checkedTime||'';check.initialNotes=previous.initialNotes||previous.notes||'';}else if(status==='Atraso'){check.initialStatus='Atraso';check.initialCheckedTime=check.checkedTime;check.initialNotes=check.notes;}if(String(check.presentTeacher||'').trim()){check.followUpPending=false;check.followUpTeacher=check.followUpTeacher||check.presentTeacher;check.followUpCheckedTime=check.followUpCheckedTime||check.checkedTime||deviceTime();}if(check.excludeFromTeacherFicha){check.followUpPending=false;}checks[idx]=check;const complete=checks.every(c=>c.done);const followUps=checks.filter(c=>c.followUpPending&&!String(c.presentTeacher||'').trim()&&!String(c.followUpTeacher||'').trim()&&!c.followUpConcludedWithoutTeacher);const summaryStatuses=checks.map(c=>c.status).filter(Boolean);const summary=summaryStatuses.length?(new Set(summaryStatuses).size===1?summaryStatuses[0]:'Fiscalização concluída'):null;const updated={...x,roomChecks:checks,status:complete?summary:null,recordStatus:complete?'Fiscalizado':'Pendente',presentTeacher:complete?checks.filter(c=>!['Professor não identificado','Sala vazia'].includes(c.status)).map(c=>c.presentTeacher).filter(Boolean).join(' / '):x.presentTeacher||null,presentRoom:complete?checks.map(c=>c.presentRoom||c.room).join(' / '):x.presentRoom||null,checkedTime:complete?checks.map(c=>c.checkedTime).filter(Boolean).join(' / '):x.checkedTime||null,realStart:complete?checks.map(c=>c.realStart).filter(Boolean).join(' / '):x.realStart||null,realEnd:complete?checks.map(c=>c.realEnd).filter(Boolean).join(' / '):x.realEnd||null,notes:complete?checks.map(c=>c.notes).filter(Boolean).join(' | '):x.notes||null,followUpPending:followUps.length>0,updatedAt:nowIso};await db.put('schedule',updated);const oldIns=state.inspections.filter(i=>i.scheduleId===x.id&&String(i.presentRoom||i.plannedRoom||'')===String(room)).sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||'')))[0];const inspectionRecord={id:oldIns?.id||crypto.randomUUID(),scheduleId:x.id,date:x.date,day:x.day,scheduledTeacher:(unidentified||emptyRoom)?'':x.scheduledTeacher,presentTeacher:check.presentTeacher,excludeFromTeacherFicha:unidentified||emptyRoom,plannedRoom:room,presentRoom:check.presentRoom||room,plannedTime:`${x.start||''} – ${x.end||''}`,checkedTime:check.checkedTime,realTime:`${check.realStart||''}/${check.realEnd||''}`,status:check.status,notes:check.notes,verifiedBy:state.settings.responsible||APP_META.responsible,createdAt:oldIns?.createdAt||nowIso,updatedAt:nowIso,followUpPending:check.followUpPending,initialStatus:check.initialStatus||'',initialCheckedTime:check.initialCheckedTime||'',followUpCheckedTime:check.followUpCheckedTime||'',followUpTeacher:check.followUpTeacher||'',followUpNotes:check.followUpNotes||''};await db.put('inspections',inspectionRecord);await reload();closeDialog();state.date=x.date;state.view='ronda';render();window.scrollTo({top:0,behavior:'smooth'});if(!complete){const left=checks.filter(c=>!c.done);toast(`Sala ${room} salva. Ainda falta ${left.length} sala(s): ${left.map(c=>c.room).join(', ')}.`);}else if(followUps.length){toast(`Ronda concluída. ${followUps.length} retorno(s) ficaram pendentes para verificar a chegada.`);}else{toast('Ronda concluída. Todas as salas foram fiscalizadas e ela saiu das pendências.');}}
+async function saveInspection(e){e.preventDefault();const id=$('#inspectionId').value;const x=state.schedule.find(r=>String(r.id)===String(id));if(!x)return;const dlg=$('#inspectionDialog');const mode=dlg.dataset.mode||'normal';const room=$('#fTargetRoom').value;const p=roomProgress(x);const checks=p.checks.map(c=>({...c}));const idx=checks.findIndex(c=>c.room===room);if(idx<0){toast('Sala não encontrada.','error');return;}const previous=checks[idx];let status=$('#fStatus').value;const teacherNames=uniqueTeacherNames([...document.querySelectorAll('.fTeacherEntry')].map(el=>el.value.trim()));const selectedTeacher=teacherNames.join(' / ');if(teacherNames.includes('Professor não identificado'))status='Professor não identificado';const nowIso=new Date().toISOString();if(!status){toast('Selecione a situação da sala.','error');return;}const unidentified=status==='Professor não identificado'||teacherNames.includes('Professor não identificado');if(unidentified)status='Professor não identificado';const emptyRoom=status==='Sala vazia';const check={...previous,room,done:true,status,presentTeacher:(unidentified||emptyRoom)?'':selectedTeacher,presentRoom:$('#fRoom').value.trim()||room,checkedTime:$('#fChecked').value,realStart:$('#fStart').value,realEnd:$('#fEnd').value,notes:$('#fNotes').value.trim(),excludeFromTeacherFicha:unidentified||emptyRoom,followUpPending:status==='Atraso'&&!unidentified&&!emptyRoom&&!($('#fTeacher').value.trim())?true:false,followUpCheckedTime:previous.followUpCheckedTime||'',followUpTeacher:previous.followUpTeacher||'',followUpNotes:previous.followUpNotes||''};if(mode==='followup'){check.followUpPending=!String(check.presentTeacher||'').trim();check.followUpCheckedTime=check.presentTeacher?($('#fChecked').value||deviceTime()):'';check.followUpTeacher=$('#fTeacher').value.trim();check.followUpNotes=$('#fNotes').value.trim();check.initialStatus=previous.initialStatus||previous.status||'Atraso';check.initialCheckedTime=previous.initialCheckedTime||previous.checkedTime||'';check.initialNotes=previous.initialNotes||previous.notes||'';}else if(status==='Atraso'){check.initialStatus='Atraso';check.initialCheckedTime=check.checkedTime;check.initialNotes=check.notes;}if(String(check.presentTeacher||'').trim()){check.followUpPending=false;check.followUpTeacher=check.followUpTeacher||check.presentTeacher;check.followUpCheckedTime=check.followUpCheckedTime||check.checkedTime||deviceTime();}if(check.excludeFromTeacherFicha){check.followUpPending=false;}checks[idx]=check;const complete=checks.every(c=>c.done);const followUps=checks.filter(c=>c.followUpPending&&!String(c.presentTeacher||'').trim()&&!String(c.followUpTeacher||'').trim()&&!c.followUpConcludedWithoutTeacher);const summaryStatuses=checks.map(c=>c.status).filter(Boolean);const summary=summaryStatuses.length?(new Set(summaryStatuses).size===1?summaryStatuses[0]:'Fiscalização concluída'):null;const updated={...x,roomChecks:checks,status:complete?summary:null,recordStatus:complete?'Fiscalizado':'Pendente',presentTeacher:complete?checks.filter(c=>!['Professor não identificado','Sala vazia'].includes(c.status)).map(c=>c.presentTeacher).filter(Boolean).join(' / '):x.presentTeacher||null,presentRoom:complete?checks.map(c=>c.presentRoom||c.room).join(' / '):x.presentRoom||null,checkedTime:complete?checks.map(c=>c.checkedTime).filter(Boolean).join(' / '):x.checkedTime||null,realStart:complete?checks.map(c=>c.realStart).filter(Boolean).join(' / '):x.realStart||null,realEnd:complete?checks.map(c=>c.realEnd).filter(Boolean).join(' / '):x.realEnd||null,notes:complete?checks.map(c=>c.notes).filter(Boolean).join(' | '):x.notes||null,followUpPending:followUps.length>0,updatedAt:nowIso};await db.put('schedule',updated);const oldIns=state.inspections.filter(i=>i.scheduleId===x.id&&String(i.presentRoom||i.plannedRoom||'')===String(room)).sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||'')))[0];const inspectionRecord={id:oldIns?.id||crypto.randomUUID(),scheduleId:x.id,date:x.date,day:x.day,scheduledTeacher:(unidentified||emptyRoom)?'':x.scheduledTeacher,presentTeacher:check.presentTeacher,excludeFromTeacherFicha:unidentified||emptyRoom,plannedRoom:room,presentRoom:check.presentRoom||room,plannedTime:`${x.start||''} – ${x.end||''}`,checkedTime:check.checkedTime,realTime:`${check.realStart||''}/${check.realEnd||''}`,status:check.status,notes:check.notes,verifiedBy:state.settings.responsible||APP_META.responsible,createdAt:oldIns?.createdAt||nowIso,updatedAt:nowIso,followUpPending:check.followUpPending,initialStatus:check.initialStatus||'',initialCheckedTime:check.initialCheckedTime||'',followUpCheckedTime:check.followUpCheckedTime||'',followUpTeacher:check.followUpTeacher||'',followUpNotes:check.followUpNotes||''};await db.put('inspections',inspectionRecord);await reload();closeDialog();state.date=x.date;state.view='ronda';render();window.scrollTo({top:0,behavior:'smooth'});if(!complete){const left=checks.filter(c=>!c.done);toast(`Sala ${room} salva. Ainda falta ${left.length} sala(s): ${left.map(c=>c.room).join(', ')}.`);}else if(followUps.length){toast(`Ronda concluída. ${followUps.length} retorno(s) ficaram pendentes para verificar a chegada.`);}else{toast('Ronda concluída. Todas as salas foram fiscalizadas e ela saiu das pendências.');}}
+// Aulas manuais novas são guardadas como modelos semanais. As ocorrências
+// são registros independentes por data; fiscalizar uma semana não conclui as demais.
+async function ensureWeeklyOccurrences(referenceDate=todayISO()){
+  const setting=await db.get('settings','weeklyLessons');
+  const templates=Array.isArray(setting?.items)?setting.items:[];
+  if(!templates.length)return 0;
+  const current=await db.getAll('schedule');
+  const deleted=await db.get('settings','deletedScheduleIds');
+  const ids=new Set([...current.map(x=>String(x.id)),...(deleted?.ids||[]).map(String)]);
+  const writes=[];
+  const startRef=new Date(referenceDate+'T12:00:00');
+  const horizon=new Date(startRef); horizon.setDate(horizon.getDate()+370);
+  for(const template of templates){
+    const anchor=new Date(String(template.date)+'T12:00:00');
+    if(Number.isNaN(anchor.getTime()))continue;
+    const cursor=new Date(anchor);
+    while(cursor<=horizon){
+      const date=`${cursor.getFullYear()}-${String(cursor.getMonth()+1).padStart(2,'0')}-${String(cursor.getDate()).padStart(2,'0')}`;
+      const id=`${template.id}__${date}`;
+      if(!ids.has(id)){
+        const day=cursor.toLocaleDateString('pt-BR',{weekday:'long'}).replace(/^./,m=>m.toUpperCase());
+        const occurrence={...template,id,date,day,recurrenceTemplateId:template.id,weeklyRecurring:true,
+          status:null,presentTeacher:null,presentRoom:null,checkedTime:null,realStart:null,realEnd:null,
+          notes:template.notes||null,recordStatus:'Pendente',followUpPending:false,
+          roomChecks:splitRooms(template.room).map(r=>emptyRoomCheck(r)),createdAt:new Date().toISOString()};
+        delete occurrence.isWeeklyTemplate;
+        writes.push(occurrence);ids.add(id);
+      }
+      cursor.setDate(cursor.getDate()+7);
+    }
+  }
+  if(writes.length)await db.bulkPut('schedule',writes);
+  return writes.length;
+}
+
 function openNewClass(){
   const dlg=$('#newClassDialog');
   $('#newClassDate').value=state.date||todayISO();
   $('#newClassStart').value=''; $('#newClassEnd').value=''; $('#newClassPeriod').value=''; $('#newClassRoom').value=''; $('#newClassSubject').value=''; $('#newClassNotes').value='';
-  const names=unique(state.schedule.flatMap(x=>[x.scheduledTeacher,x.presentTeacher]));
+  const names=uniqueTeacherNames(state.schedule.flatMap(x=>[x.scheduledTeacher,x.presentTeacher,...(x.roomChecks||[]).map(c=>c.presentTeacher)]));
   $('#newClassTeachers').innerHTML=names.map((n,i)=>`<label class="teacher-check"><input type="checkbox" name="newTeacher" value="${esc(n)}"><span>${esc(n)}</span></label>`).join('');
   dlg.showModal();
 }
@@ -490,13 +538,29 @@ async function saveNewClass(e){
     if(existing){
       const combined=unique([...splitTeachers(existing.scheduledTeacher),...teachers]);
       if(combined.length===splitTeachers(existing.scheduledTeacher).length){toast('Essa aula já existe com os professores selecionados. Nenhuma cópia foi criada.','error');return;}
-      const subjects=unique([...(String(existing.subject||'').split(/\n+/).map(v=>v.trim()).filter(Boolean)),subject]); const periods=unique([...(String(existing.period||'').split(/\s*\/\s*/).map(v=>v.trim()).filter(Boolean)),period]); await db.put('schedule',{...existing,scheduledTeacher:combined.join(' / '),subject:subjects.join('\n'),period:periods.join(' / '),updatedAt:new Date().toISOString()});
-      await reload(); state.date=date; closeNewClass(); navigate('ronda'); toast('Aula existente atualizada: professores reunidos em uma única aula.'); return;
+      const subjects=unique([...(String(existing.subject||'').split(/\n+/).map(v=>v.trim()).filter(Boolean)),subject]); const periods=unique([...(String(existing.period||'').split(/\s*\/\s*/).map(v=>v.trim()).filter(Boolean)),period]);
+      const updatedAt=new Date().toISOString();
+      await db.put('schedule',{...existing,scheduledTeacher:combined.join(' / '),subject:subjects.join('\n'),period:periods.join(' / '),updatedAt});
+      if(existing.recurrenceTemplateId){
+        const weeklySetting=await db.get('settings','weeklyLessons')||{key:'weeklyLessons',items:[]};
+        weeklySetting.items=(weeklySetting.items||[]).map(t=>String(t.id)===String(existing.recurrenceTemplateId)?{...t,scheduledTeacher:combined.join(' / '),subject:subjects.join('\n'),period:periods.join(' / '),updatedAt}:t);
+        await db.put('settings',weeklySetting);
+        const occurrences=await db.getAll('schedule');
+        for(const occurrence of occurrences){
+          if(String(occurrence.recurrenceTemplateId)!==String(existing.recurrenceTemplateId)||String(occurrence.date)<String(date)||String(occurrence.id)===String(existing.id)||!roundIsPending(occurrence))continue;
+          await db.put('schedule',{...occurrence,scheduledTeacher:combined.join(' / '),subject:subjects.join('\n'),period:periods.join(' / '),updatedAt});
+        }
+      }
+      await reload(); state.date=date; closeNewClass(); navigate('ronda'); toast(existing.recurrenceTemplateId?'Programação semanal atualizada; as próximas semanas foram ajustadas.':'Aula existente atualizada: professores reunidos em uma única aula.'); return;
     }
-    const baseId=`MANUAL-${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
-    const day=new Date(date+'T00:00:00').toLocaleDateString('pt-BR',{weekday:'long'}).replace(/^./,m=>m.toUpperCase());
-    const record={id:baseId,date,day,period,scheduledTeacher:teachers.join(' / '),presentTeacher:null,room,subject,start,end,checkedTime:null,realStart:null,realEnd:null,rotation:null,status:null,verifiedBy:state.settings.responsible||APP_META.responsible,notes:notes||null,recordStatus:'Pendente',sourceSheet:'Cadastro manual',sourceRow:null,createdManually:true,createdAt:new Date().toISOString(),roomChecks:splitRooms(room).map(r=>emptyRoomCheck(r))};
-    await db.add('schedule',record); await reload(); state.date=date; closeNewClass(); navigate('ronda'); toast('Aula adicionada uma única vez, com todos os professores escalados.');
+    const baseId=`WEEKLY-${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
+    const day=new Date(date+'T12:00:00').toLocaleDateString('pt-BR',{weekday:'long'}).replace(/^./,m=>m.toUpperCase());
+    const template={id:baseId,date,day,period,scheduledTeacher:teachers.join(' / '),presentTeacher:null,room,subject,start,end,checkedTime:null,realStart:null,realEnd:null,rotation:null,status:null,verifiedBy:state.settings.responsible||APP_META.responsible,notes:notes||null,recordStatus:'Pendente',sourceSheet:'Cadastro manual — programação semanal',sourceRow:null,createdManually:true,isWeeklyTemplate:true,createdAt:new Date().toISOString(),roomChecks:splitRooms(room).map(r=>emptyRoomCheck(r))};
+    const weeklySetting=await db.get('settings','weeklyLessons')||{key:'weeklyLessons',items:[]};
+    weeklySetting.items=[...(weeklySetting.items||[]),template];
+    await db.put('settings',weeklySetting);
+    await ensureWeeklyOccurrences(date);
+    await reload(); state.date=date; closeNewClass(); navigate('ronda'); toast(`Aula cadastrada permanentemente para todas as ${day.toLowerCase()}s.`);
   } finally { savingNewClass=false; if(submit) submit.disabled=false; }
 }
 
@@ -509,7 +573,7 @@ async function deleteHistory(id,inspectionId){
 
 async function saveConfig(){const responsible=$('#cfgResponsible').value.trim();await db.put('settings',{key:'app',institution:state.settings.institution||APP_META.institution,responsible});await reload();toast('Configuração salva.')}
 async function backup(){const data=await db.exportDatabase();download(`fiscaliza-docente-backup-${todayISO()}.json`,JSON.stringify(data,null,2),'application/json');toast('Backup exportado.')}
-async function restoreBackup(file){if(!file)return;try{const data=JSON.parse(await file.text());if(!confirm('Restaurar este backup substituirá os dados locais atuais. Continuar?'))return;await db.importDatabase(data);await reload();render();toast('Backup restaurado.')}catch(err){toast(err.message||'Backup inválido.','error')}}
+async function restoreBackup(file){if(!file)return;try{const data=JSON.parse(await file.text());if(data?.importMode==='merge-schedule'){const incoming=Array.isArray(data.schedule)?data.schedule:[];if(!confirm(`Adicionar ${incoming.length} aulas à Ronda sem substituir os registros atuais? As aulas já existentes serão ignoradas.`))return;const current=await db.getAll('schedule');const ids=new Set(current.map(x=>String(x.id)));const key=x=>[x.date,x.start,x.end,String(x.room||'').trim().toLowerCase(),String(x.subject||'').replace(/\s+/g,' ').trim().toLowerCase(),String(x.scheduledTeacher||'').trim().toLowerCase()].join('|');const keys=new Set(current.map(key));const additions=incoming.filter(x=>!ids.has(String(x.id))&&!keys.has(key(x)));if(additions.length)await db.bulkPut('schedule',additions);await reload();render();toast(`${additions.length} aulas adicionadas à Ronda; os registros existentes foram preservados.`);return;}if(!confirm('Restaurar este backup substituirá os dados locais atuais. Continuar?'))return;await db.importDatabase(data);await reload();render();toast('Backup restaurado.')}catch(err){toast(err.message||'Backup inválido.','error')}}
 function exportHistory(){const rows=historyRows().map(x=>({data:x.date,professor_escalado:x.scheduledTeacher||x.assignedName,professor_presente:x.presentTeacher,situacao:x.status,disciplina:String(x.subject||'').replace(/\n/g,' / '),periodo:x.period||'',sala_prevista:x.plannedRoom||x.room,sala_fiscalizada:x.presentRoom,horario_aula:x.plannedTime||[x.start,x.end].filter(Boolean).join(' - '),horario_fiscalizado:x.checkedTime,observacoes:x.notes,origem:x.source,registro_atualizado:x.updatedAt||x.createdAt}));const headers=Object.keys(rows[0]||{data:'',professor_escalado:'',professor_presente:'',situacao:'',disciplina:'',periodo:'',sala_prevista:'',sala_fiscalizada:'',horario_aula:'',horario_fiscalizado:'',observacoes:'',origem:'',registro_atualizado:''});download('historico-fiscalizacao.csv','\ufeff'+[headers.join(';'),...rows.map(r=>headers.map(k=>'"'+String(r[k]??'').replaceAll('"','""')+'"').join(';'))].join('\n'),'text/csv;charset=utf-8')}
 function fmtMonth(v){return v?new Date(v+'-01T00:00:00').toLocaleDateString('pt-BR',{month:'long',year:'numeric'}):'—'}
 function generateDailyPdf(){
