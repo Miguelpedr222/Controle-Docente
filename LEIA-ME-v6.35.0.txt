@@ -1,0 +1,31 @@
+FISCALIZA DOCENTE — UNIG | V6.35.0
+
+Correção das fichas individuais: a identificação de fiscalizações duplicadas
+usa os dados funcionais, independentemente do ID e da origem (Ronda/Histórico).
+Compara docente, data, horário fiscalizado, situação, disciplina, período,
+salas, professores presentes/escalados e observações; horários previstos e
+reais distintos são preservados. Se faltar data ou hora fiscalizada, não
+presume duplicidade. Campos de horário complementares só são consolidados
+quando não houver conflito ou ambiguidade.
+
+A ficha, os totais e os indicadores individuais passam a usar a lista
+consolidada. Não há exclusão física, migração destrutiva, limpeza de IndexedDB
+ou alteração de Supabase. As rondas e o histórico originais permanecem intactos.
+A correção é aplicada também a dados futuros quando as fichas são carregadas.
+
+Teste de regressão com backup de 20/10/2026: 1153 aulas, 163 inspeções,
+58 fichas mantidas, 273 para 227 cartões nas fichas (46 repetições removidas
+na exibição). Testes simulados preservam registros de datas, horários,
+salas, situações, disciplinas, períodos, docentes e observações distintos.
+Não houve teste no tablet real nem acesso à base atual ou à nuvem.
+
+PUBLICAÇÃO:
+1. Faça backup atualizado pelo aplicativo no tablet (Configurações).
+2. Extraia o ZIP e publique os arquivos do aplicativo da pasta fiscaliza_v6
+   no mesmo diretório do GitHub Pages usado atualmente. A pasta supa_actual
+   também está atualizada, caso seja a pasta de publicação usada. Não publique
+   arquivos de backup JSON nem misture arquivos antigos e novos.
+3. Após o deploy, abra o aplicativo conectado à internet. Se preciso, abra
+   pelo Chrome no endereço habitual e recarregue; confira V6.35.0.
+4. Confira as fichas, o Histórico e as Rondas. Não desinstale o aplicativo,
+   não limpe os dados do Chrome/site, nem restaure o backup antigo do ZIP.

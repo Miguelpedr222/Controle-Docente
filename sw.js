@@ -1,9 +1,9 @@
 /* Fiscaliza Docente PWA - reconstrução do mecanismo de atualização */
-const BUILD_VERSION = "6.34.0";
+const BUILD_VERSION = "6.35.0";
 const CACHE_NAME = `fiscaliza-docente-shell-v${BUILD_VERSION}`;
 const CACHE_PREFIX = "fiscaliza-docente-shell-v";
 const SHELL = [
-  "./", "./index.html?v=6.34.0", "./style.css?v=6.34.0", "./app.js?v=6.34.0",
+  "./", "./index.html?v=6.35.0", "./style.css?v=6.35.0", "./app.js?v=6.35.0",
   "./supabase-sync.js", "./data.js", "./database.js", "./utils.js",
   "./manifest.webmanifest", "./icon-192.png", "./icon-512.png",
   "./icon-512-maskable.png", "./unig-logo.png", "./unig-logo-transparent.png"
@@ -51,7 +51,7 @@ self.addEventListener("fetch", event => {
       }
       return fresh;
     } catch (err) {
-      const fallback = await cache.match(req) || (nav ? await cache.match("./index.html?v=6.34.0") : null) || (nav ? await cache.match("./index.html") : null);
+      const fallback = await cache.match(req) || (nav ? await cache.match("./index.html?v=6.35.0") : null) || (nav ? await cache.match("./index.html") : null);
       if (fallback) return fallback;
       throw err;
     }
