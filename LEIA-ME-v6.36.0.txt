@@ -1,0 +1,44 @@
+FISCALIZA DOCENTE — UNIG | V6.36.0
+
+Fichas individuais: consolidação por professor presente, dia, minuto da
+fiscalização e sala efetivamente fiscalizada. Professor escalado, sala prevista,
+observações, disciplina e origem não impedem a consolidação no mesmo minuto e
+sala. Normaliza número da sala, prefixo de bloco e horário; não une blocos
+explicitamente distintos como se fossem a mesma sala.
+
+Em minutos diferentes na mesma sala, consolida apenas quando disciplina,
+período, situação e intervalo previsto são iguais e ambos os horários conferidos
+estão dentro desse intervalo. Preserva mudanças de situação em minutos distintos,
+aulas em horários diferentes e dados sem horário identificável.
+
+Em salas distintas, retira da ficha conflitos no mesmo minuto ou quando ambas
+as verificações estão dentro de uma interseção dos horários reais registrados.
+Não usa apenas a sobreposição da escala como prova. Dá preferência ao registro
+com sala efetiva explícita e individual, atualização mais recente, origem Ronda e
+completude, nessa ordem. A preferência é automática, não certifica qual sala
+está correta. A seção expansível Consolidação permite conferir os registros
+retirados e o registro mantido. Nenhuma alteração física nos registros originais.
+Corrige ainda a atribuição indevida de docente/horário agregado a outra sala
+quando uma ronda possui múltiplas salas.
+
+Testes locais Node: reprodução dos cartões da imagem, salas/horários normalizados,
+conflitos simultâneos, aulas distintas, mudança de situação, limites de horários,
+dados incompletos, atribuição por sala e geração de todas as fichas.
+Backup incluído: 1153 aulas e 163 inspeções intactas, 58 fichas preservadas,
+227 cartões antes (V6.35.0) e 101 depois (V6.36.0), redução líquida de 126.
+Sem teste no tablet real nem acesso ao banco remoto.
+
+PUBLICAÇÃO SEGURA:
+1. No tablet, Configurações > Fazer backup; guarde o JSON atualizado.
+2. Extraia o ZIP e publique os arquivos do aplicativo da pasta fiscaliza_v6
+   no mesmo diretório usado atualmente no GitHub Pages. Se usa supa_actual,
+   publique os arquivos dessa pasta, que também está atualizada. Não publique
+   backups JSON, não misture versões e não altere o endereço do aplicativo.
+3. Aguarde o deploy e abra o aplicativo com internet. Verifique a versão V6.36.0.
+   Se necessário, abra pelo Chrome no endereço habitual e recarregue.
+4. Confira a ficha da professora da imagem, os indicadores, Histórico e Rondas.
+   Não desinstale o app, não limpe os dados do Chrome/site, não restaure o backup
+   antigo incluído neste pacote.
+
+IndexedDB, Supabase e os registros originais permanecem com a mesma estrutura.
+O filtro é aplicado ao carregar as fichas, inclusive para fiscalizações futuras.

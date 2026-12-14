@@ -251,47 +251,81 @@ function dashboard(){
       <section class="card panel exec-day-card"><div class="exec-section-head"><div><span class="exec-eyebrow">ACOMPANHAMENTO DIÁRIO</span><h2>Progresso da Ronda</h2><p>${fmtDate(selectedDate)}</p></div></div><div class="exec-day-progress"><div class="exec-day-progress-ring" style="--progress:${coverage*3.6}deg"><div><strong>${coverage}%</strong><span>concluído</span></div></div><div class="exec-day-summary"><div><span>Salas fiscalizadas</span><strong>${doneChecks.length}</strong></div><div><span>Salas restantes</span><strong>${pendingChecks.length}</strong></div><div><span>Aulas concluídas</span><strong>${completeAulas} / ${totalAulas}</strong></div></div></div><button class="btn primary exec-open-rounds" data-go="ronda">Abrir Rondas <span aria-hidden="true">→</span></button></section></div>
   </div>`;
 }
-// A identidade de uma fiscalização na ficha é o conteúdo, não a chave do banco.
-function fichaText(value){return String(value??'').normalize('NFC').replace(/[–—−]/g,'-').replace(/\s+/g,' ').trim().toLocaleLowerCase('pt-BR');}
-function fichaTime(value){const text=fichaText(value);return text.replace(/\b(\d{1,2}):(\d{2})(?::00)?\b/g,(_,h,m)=>h.padStart(2,'0')+':'+m);}
-function fichaTeachers(value){return [...new Set(splitTeacherNames(value).map(teacherIdentity))].sort();}
-function fichaTiming(row){
-  const planned=String(row.plannedTime||'').match(/\d{1,2}:\d{2}(?::\d{2})?/g)||[];
-  const real=String(row.realTime||'').split('/');
-  return [row.start||planned[0],row.end||planned[1],row.realStart||real[0],row.realEnd||real[1]].map(fichaTime);
+// Consolidação exclusivamente na ficha: nenhuma escrita no IndexedDB/Supabase.
+function fichaText(value){return normRoomForMatch(value);}
+function fichaMinute(value){
+  const m=String(value??'').trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  return m&&Number(m[1])<24&&Number(m[2])<60?Number(m[1])*60+Number(m[2]):null;
+}
+function fichaInterval(row,real=false){
+  const parts=real?String(row.realTime||'').split(/\/|\n/):(String(row.plannedTime||'').match(/\d{1,2}:\d{2}(?::\d{2})?/g)||[]);
+  const start=fichaMinute((real?row.realStart:row.start)||parts[0]);
+  const end=fichaMinute((real?row.realEnd:row.end)||parts[1]);
+  return start!==null&&end!==null&&start<end?[start,end]:null;
+}
+function fichaRoomParts(value){
+  const text=fichaText(value).replace(/^sala\s+(?=\d|bloco)/,'');
+  if(!text||['sala nao definida','sala nao informada','-'].includes(text))return null;
+  const m=text.match(/^(?:bloco\s+([a-z0-9]+)\s*[-:]?\s*(?:sala\s*)?)?(\d+[a-z]?)$/);
+  return m?{number:m[2],block:m[1]||''}:{name:text.replace(/\s*-\s*/g,'-')};
+}
+function fichaRoom(row){
+  const room=fichaRoomParts(row.presentRoom||row.plannedRoom||row.room);
+  if(room?.number&&!room.block){
+    const matches=splitRooms(row.plannedRoom||row.room).map(fichaRoomParts).filter(r=>r?.number===room.number&&r.block);
+    const blocks=[...new Set(matches.map(r=>r.block))];
+    if(blocks.length===1)room.block=blocks[0];
+  }
+  return room;
+}
+function fichaRoomKey(room){return !room?'':room.number?`n:${room.block}:${room.number}`:`s:${room.name}`;}
+function fichaRank(a,b){
+  const fields=x=>[x.subject,x.period,x.notes,x.scheduledTeacher,x.plannedRoom,x.realStart,x.realEnd].filter(Boolean).length;
+  const stamp=x=>String(x.updatedAt||x.createdAt||'');
+  // Sala efetiva explícita e registro individual têm preferência; depois a
+  // atualização mais recente, Ronda e completude. Não favorece nenhum status.
+  return Number(b.explicit)-Number(a.explicit)||Number(b.single)-Number(a.single)||stamp(b.row).localeCompare(stamp(a.row))||Number(b.row.source==='Ronda')-Number(a.row.source==='Ronda')||fields(b.row)-fields(a.row)||String(a.row.id??'').localeCompare(String(b.row.id??''))||a.index-b.index;
 }
 function fichaUniqueRows(all,identity){
-  const groups=new Map(), rows=[];
-  for(const x of all){
-    if(!x?.status)continue;
-    // Sem data ou horário da fiscalização, não presume que dois eventos são iguais.
-    const date=fichaText(x.date), checked=fichaTime(x.checkedTime);
-    if(!date||!/^\d{2}:\d{2}(?::\d{2})?$/.test(checked)){rows.push(x);continue;}
-    const key=JSON.stringify([date,checked,identity,fichaText(x.status),fichaTeachers(x.scheduledTeacher),fichaTeachers(x.presentTeacher),fichaText(x.subject),fichaText(x.period),fichaText(x.plannedRoom||x.presentRoom),fichaText(x.presentRoom||x.plannedRoom),fichaText(x.notes)]);
-    if(!groups.has(key))groups.set(key,[]);
-    groups.get(key).push({row:x,timing:fichaTiming(x)});
+  const byDate=new Map(),rows=[],suppressed=[];
+  for(const [index,row] of all.entries()){
+    if(!row?.status)continue;
+    const date=String(row.date||'').trim(),minute=fichaMinute(row.checkedTime),room=fichaRoom(row);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||minute===null||!room){rows.push(row);continue;}
+    const item={row,index,minute,room,explicit:row._fichaRoomExplicit??Boolean(row.presentRoom),single:!!room.number||!/(?:\s+e\s+|\s*\/\s*|;)/i.test(String(row.presentRoom||row.plannedRoom||row.room||'')),planned:fichaInterval(row),real:fichaInterval(row,true)};
+    if(!byDate.has(date))byDate.set(date,[]);byDate.get(date).push(item);
   }
-  for(const group of groups.values()){
-    // Agrupa primeiro cópias com horários previstos/reais idênticos. Um campo
-    // ausente só pode ser complementado se houver uma única variante compatível.
-    const variants=new Map();
-    for(const item of group){const key=JSON.stringify(item.timing);if(!variants.has(key))variants.set(key,[]);variants.get(key).push(item);}
-    const buckets=[...variants.values()].sort((a,b)=>b[0].timing.filter(Boolean).length-a[0].timing.filter(Boolean).length);
-    const unique=[];
-    for(const bucket of buckets){
-      const timing=bucket[0].timing;
-      const compatible=unique.filter(v=>timing.every((t,i)=>!t||!v.timing[i]||t===v.timing[i]));
-      // Só incorpora metadados incompletos a uma variante que os contém.
-      const target=compatible.length===1&&timing.every((t,i)=>!t||t===compatible[0].timing[i])?compatible[0]:null;
-      if(target)target.items.push(...bucket);else unique.push({timing,items:[...bucket]});
+  for(const day of byDate.values()){
+    // Número sem bloco só assume um bloco se não houver ambiguidade no dia.
+    const blocks=new Map();
+    for(const {room:r} of day)if(r.number&&r.block){if(!blocks.has(r.number))blocks.set(r.number,new Set());blocks.get(r.number).add(r.block);}
+    for(const {room:r} of day)if(r.number&&!r.block&&blocks.get(r.number)?.size===1)r.block=[...blocks.get(r.number)][0];
+    const ordered=[...day].sort(fichaRank),kept=[];
+    for(const item of ordered){
+      const reason=other=>{
+        const same=fichaRoomKey(item.room)===fichaRoomKey(other.room);
+        if(same&&item.minute===other.minute)return 'Duplicidade: mesma sala e horário';
+        // Uma cópia da mesma aula em minutos distintos só é consolidada se
+        // disciplina, situação, período e intervalo previsto coincidirem e
+        // ambas as fiscalizações estiverem dentro desse intervalo.
+        if(same&&item.planned&&other.planned&&item.planned[0]===other.planned[0]&&item.planned[1]===other.planned[1]&&item.minute>=item.planned[0]&&item.minute<item.planned[1]&&other.minute>=item.planned[0]&&other.minute<item.planned[1]&&fichaText(item.row.subject)&&fichaText(item.row.subject)===fichaText(other.row.subject)&&fichaText(item.row.period)===fichaText(other.row.period)&&fichaText(item.row.status)===fichaText(other.row.status))return 'Duplicidade: mesma aula, sala e situação';
+        // Não trata o horário da escala como prova de presença em duas salas.
+        if(!same&&item.explicit&&other.explicit&&item.single&&other.single){
+          if(item.minute===other.minute)return 'Conflito: duas salas no mesmo minuto';
+          if(item.real&&other.real){
+            const start=Math.max(item.real[0],other.real[0]),end=Math.min(item.real[1],other.real[1]);
+            if(start<end&&item.minute>=start&&item.minute<end&&other.minute>=start&&other.minute<end)return 'Conflito: horários reais simultâneos em salas diferentes';
+          }
+        }
+        return '';
+      };
+      let match=null,why='';for(const other of kept){const r=reason(other);if(r){match=other;why=r;break;}}
+      if(match)suppressed.push({row:item.row,kept:match.row,reason:why});else kept.push(item);
     }
-    for(const v of unique){
-      // Mantém um único cartão; prefere o registro mais completo, sem escrever no banco.
-      const best=[...v.items].sort((a,b)=>b.timing.filter(Boolean).length-a.timing.filter(Boolean).length||Number(b.row.source==='Ronda')-Number(a.row.source==='Ronda')||String(b.row.updatedAt||b.row.createdAt||'').localeCompare(String(a.row.updatedAt||a.row.createdAt||'')))[0].row;
-      rows.push(best);
-    }
+    rows.push(...kept.map(x=>x.row));
   }
-  return rows.sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))||fichaTime(b.checkedTime).localeCompare(fichaTime(a.checkedTime)));
+  rows.sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))||(fichaMinute(b.checkedTime)??-1)-(fichaMinute(a.checkedTime)??-1));
+  return {rows,suppressed};
 }
 function teacherAnalytics(){
   const rowsByName=new Map();
@@ -309,25 +343,26 @@ function teacherAnalytics(){
   for(const i of state.inspections){
     if(!i.status||i.excludeFromTeacherFicha||!i.presentTeacher||['Professor não identificado','Sala vazia'].includes(i.status))continue;
     const lesson=i.scheduleId!=null?lessons.get(String(i.scheduleId)):null;
-    addPresent(i.presentTeacher,{...i,date:i.date||lesson?.date,subject:i.subject||lesson?.subject,period:i.period||lesson?.period,scheduledTeacher:i.scheduledTeacher||lesson?.scheduledTeacher||'',plannedRoom:i.plannedRoom||i.presentRoom||'',presentRoom:i.presentRoom||i.plannedRoom||'',source:'Histórico'});
+    addPresent(i.presentTeacher,{...i,date:i.date||lesson?.date,subject:i.subject||lesson?.subject,period:i.period||lesson?.period,scheduledTeacher:i.scheduledTeacher||lesson?.scheduledTeacher||'',plannedRoom:i.plannedRoom||i.presentRoom||'',presentRoom:i.presentRoom||i.plannedRoom||'',_fichaRoomExplicit:!!i.presentRoom,source:'Histórico'});
   }
   for(const x of state.schedule){
     const checks=normalizeRoomChecks(x);
     for(const c of checks.filter(c=>c.done&&c.status&&!c.excludeFromTeacherFicha)){
-      if(['Professor não identificado','Sala vazia'].includes(c.status)||!String(c.presentTeacher||x.presentTeacher||'').trim())continue;
-      const row={...x,status:c.status,scheduledTeacher:x.scheduledTeacher||'',presentTeacher:c.presentTeacher||x.presentTeacher||'',plannedRoom:c.room,presentRoom:c.presentRoom||c.room,checkedTime:c.checkedTime||x.checkedTime||'',realStart:c.realStart||(checks.length===1?x.realStart:'')||'',realEnd:c.realEnd||(checks.length===1?x.realEnd:'')||'',realTime:'',notes:c.notes||x.notes||'',source:'Ronda',scheduleId:x.id};
+      const presentTeacher=c.presentTeacher||(checks.length===1?x.presentTeacher:'')||'';
+      if(['Professor não identificado','Sala vazia'].includes(c.status)||!String(presentTeacher).trim())continue;
+      const row={...x,status:c.status,scheduledTeacher:x.scheduledTeacher||'',presentTeacher,plannedRoom:c.room,presentRoom:c.presentRoom||c.room,_fichaRoomExplicit:!!c.presentRoom,checkedTime:c.checkedTime||(checks.length===1?x.checkedTime:'')||'',realStart:c.realStart||(checks.length===1?x.realStart:'')||'',realEnd:c.realEnd||(checks.length===1?x.realEnd:'')||'',realTime:'',notes:c.notes||x.notes||'',source:'Ronda',scheduleId:x.id};
       addPresent(row.presentTeacher,row);
     }
   }
   return [...rowsByName.entries()].map(([identity,{name,rows:all}])=>{
-    const rows=fichaUniqueRows(all,identity);
+    const {rows,suppressed}=fichaUniqueRows(all,identity);
     const done=rows;
     const occurrences=done.filter(x=>x.status!=='Presente').length;
     const present=done.filter(x=>x.status==='Presente').length;
     const late=done.filter(x=>x.status==='Atraso').length;
     const absences=done.filter(x=>['Falta','Professor não localizado'].includes(x.status)||String(x.status).toLowerCase().includes('ausente')).length;
     const rate=done.length?Math.round(present/done.length*100):0;
-    return {name,identity,rows,done,occurrences,present,late,absences,rate};
+    return {name,identity,rows,suppressed,done,occurrences,present,late,absences,rate};
   }).sort((a,b)=>a.name.localeCompare(b.name,'pt-BR'));
 }
 function teacherRows(name){return teacherAnalytics().find(x=>x.identity===teacherIdentity(name))?.rows||[];}
@@ -350,7 +385,8 @@ function ficha(){
   <section class="teacher-profile teacher-profile-v2 card"><div class="profile-main"><div class="avatar">${esc(name.split(/\s+/).slice(0,2).map(x=>x[0]).join('').toUpperCase())}</div><div><span class="muted">FICHA INDIVIDUAL · PROFESSOR PRESENTE</span><h2>${esc(name)}</h2><p>${rows.length} fiscalização(ões) válida(s) · duplicatas consolidadas</p></div></div><div class="profile-status ${s.className}"><strong>${s.label}</strong><span>${s.reason}</span></div></section>
   <section class="metrics profile-metrics">${metric('Fiscalizações',rows.length,'registros únicos')}${metric('Presenças',analytics.present,'situação presente')}${metric('Atrasos',analytics.late,'situação atraso')}${metric('Outras ocorrências',analytics.occurrences-analytics.late,'demais situações registradas')}</section>
   <div class="dashboard-grid teacher-info-grid"><section class="card panel"><div class="panel-head"><h2>Distribuição das situações</h2><span class="muted">Somente registros válidos</span></div>${byStatus.length?byStatus.map(([st,n])=>`<div class="kpi"><span>${esc(st)}</span>${badge(st)}<strong style="margin-left:auto">${n}</strong></div>`).join(''):'<div class="empty">Nenhuma situação registrada.</div>'}</section><section class="card panel"><div class="panel-head"><h2>Disciplinas e salas</h2></div>${rooms.length?rooms.map(v=>`<div class="teacher-info-row"><span>${esc(v)}</span></div>`).join(''):'<div class="empty">Sem dados disponíveis.</div>'}</section></div>
-  <section class="card panel teacher-records"><div class="panel-head"><div><h2>Registros de fiscalização</h2><span class="muted">Cada cartão corresponde a uma fiscalização única; o docente precisa constar como professor presente.</span></div><span class="badge other">${rows.length} registros</span></div><div class="teacher-record-list">${rows.length?rows.map(x=>`<article class="teacher-record"><div class="teacher-record-top"><div><span class="teacher-record-date">${esc(fmtDate(x.date))}</span><h3>${esc(x.subject||'Disciplina não informada')}</h3></div>${badge(x.status)}</div><div class="teacher-record-fields"><div><small>Professor presente</small><strong>${esc(x.presentTeacher||name)}</strong></div><div><small>Professor escalado</small><strong>${esc(x.scheduledTeacher||'—')}</strong></div><div><small>Horário fiscalizado</small><strong>${esc(x.checkedTime||'Não informado')}</strong></div><div><small>Período</small><strong>${esc(x.period||'—')}</strong></div><div><small>Sala prevista</small><strong>${esc(x.plannedRoom||x.room||'—')}</strong></div><div><small>Sala fiscalizada</small><strong>${esc(x.presentRoom||x.plannedRoom||x.room||'—')}</strong></div><div><small>Origem</small><strong>${esc(x.source||'Fiscalização')}</strong></div></div>${x.notes?`<div class="teacher-record-notes"><small>Observações</small><p>${esc(x.notes)}</p></div>`:''}</article>`).join(''):'<div class="empty">Nenhum registro encontrado.</div>'}</div></section>`;
+  <section class="card panel teacher-records"><div class="panel-head"><div><h2>Registros de fiscalização</h2><span class="muted">Cada cartão corresponde a uma fiscalização única; o docente precisa constar como professor presente.</span></div><span class="badge other">${rows.length} registros</span></div><div class="teacher-record-list">${rows.length?rows.map(x=>`<article class="teacher-record"><div class="teacher-record-top"><div><span class="teacher-record-date">${esc(fmtDate(x.date))}</span><h3>${esc(x.subject||'Disciplina não informada')}</h3></div>${badge(x.status)}</div><div class="teacher-record-fields"><div><small>Professor presente</small><strong>${esc(x.presentTeacher||name)}</strong></div><div><small>Professor escalado</small><strong>${esc(x.scheduledTeacher||'—')}</strong></div><div><small>Horário fiscalizado</small><strong>${esc(x.checkedTime||'Não informado')}</strong></div><div><small>Período</small><strong>${esc(x.period||'—')}</strong></div><div><small>Sala prevista</small><strong>${esc(x.plannedRoom||x.room||'—')}</strong></div><div><small>Sala fiscalizada</small><strong>${esc(x.presentRoom||x.plannedRoom||x.room||'—')}</strong></div><div><small>Origem</small><strong>${esc(x.source||'Fiscalização')}</strong></div></div>${x.notes?`<div class="teacher-record-notes"><small>Observações</small><p>${esc(x.notes)}</p></div>`:''}</article>`).join(''):'<div class="empty">Nenhum registro encontrado.</div>'}</div></section>
+  ${analytics.suppressed.length?`<section class="card panel"><details><summary style="cursor:pointer;font-weight:600">Consolidação: ${analytics.suppressed.length} registro(s) não contabilizado(s)</summary><p class="muted">Cópias e conflitos de horário foram retirados dos indicadores da ficha, mas continuam no banco original. Revise os conflitos antes de tomar decisões sobre o docente.</p>${analytics.suppressed.map(({row,kept,reason})=>`<div class="teacher-info-row" style="display:block"><strong>${esc(reason)}</strong><p class="muted">${esc(fmtDate(row.date))} · ${esc(row.checkedTime||'—')} · ${esc(row.presentRoom||row.plannedRoom||'—')} · ${esc(row.status)} (${esc(row.source)})</p><p>Registro mantido: ${esc(kept.checkedTime||'—')} · ${esc(kept.presentRoom||kept.plannedRoom||'—')} · ${esc(kept.status)} (${esc(kept.source)})</p></div>`).join('')}</details></section>`:''}`;
 }
 function monthlyAnalytics(month){
   const months=[]; const base=new Date(month+'-01T00:00:00'); for(let i=5;i>=0;i--){const d=new Date(base.getFullYear(),base.getMonth()-i,1);const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;const total=state.schedule.filter(x=>String(x.date||'').startsWith(key)&&x.status).length;months.push({key,total,label:d.toLocaleDateString('pt-BR',{month:'short'}).replace('.','')});} const max=Math.max(1,...months.map(x=>x.total)); return months.map(x=>({...x,max}));
@@ -478,7 +514,7 @@ function relatorios(){
  <details class="monthly-report-details" open><summary>Relatório mensal completo <span class="muted">${fmtMonth(month)}</span></summary><div class="report-layout"><section class="card panel"><div class="panel-head"><h2>Resumo do mês</h2></div><div class="monthly-report-tools"><input class="control" type="month" id="reportMonth" value="${month}"><button class="btn primary" id="generatePdf">Gerar PDF mensal</button></div><div class="kpi"><span>Total de fiscalizações registradas</span><strong>${occurrences.length}</strong></div><div class="kpi"><span>Professores identificados fiscalizados</span><strong>${teachers.length}</strong></div><div class="kpi"><span>Professor não identificado</span><strong>${counts['Professor não identificado']||0}</strong></div><div class="kpi"><span>Sala vazia</span><strong>${counts['Sala vazia']||0}</strong></div>${Object.entries(counts).sort((a,b)=>b[1]-a[1]).map(([n,v])=>`<div class="kpi"><span>${esc(n)}</span><strong>${v}</strong></div>`).join('')||'<div class="empty">Nenhuma fiscalização com situação registrada no período selecionado.</div>'}</section><section class="card panel"><div class="panel-head"><h2>Prévia dos registros</h2><span class="muted">${fmtMonth(month)}</span></div>${occurrences.length?`<div class="monthly-record-cards">${occurrences.map((x,i)=>`<article class="monthly-record-card"><div class="monthly-record-card-head"><div><span class="record-index">REGISTRO ${String(i+1).padStart(2,'0')}</span><h3>${esc(x.subject||'Disciplina não informada')}</h3><p>${fmtDate(x.date)}${x.day?' · '+esc(x.day):''} · ${esc(x.period||'Período não informado')}</p></div><div class="record-status">${badge(x.status||'Sem situação')}</div></div><div class="monthly-record-fields"><div><span>Horário da aula</span><strong>${esc(x.start&&x.end?x.start+'–'+x.end:(x.plannedTime||'—'))}</strong>${x.realStart||x.realEnd?`<small>Real: ${esc(x.realStart||'—')}${x.realEnd?'–'+esc(x.realEnd):''}</small>`:''}</div><div><span>Horário fiscal</span><strong>${esc(x.checkedTime||'Não informado')}</strong></div><div><span>Professor escalado</span><strong>${esc(x.scheduledTeacher||x.assignedName||'—')}</strong></div><div><span>Professor presente</span><strong>${esc(x.presentTeacher||'—')}</strong></div><div><span>Sala prevista</span><strong>${esc(x.plannedRoom||x.room||'—')}</strong></div><div><span>Sala fiscalizada</span><strong>${esc(x.presentRoom||x.room||x.plannedRoom||'—')}</strong></div></div><div class="monthly-record-notes"><span>Observações</span><p>${esc(x.notes||'Nenhuma observação registrada.')}</p></div></article>`).join('')}</div>`:'<div class="empty">Nenhuma fiscalização com situação registrada no período.</div>'}</section></div></details>`;
 }
 
-function config(){return `${pageHead('Configurações','Preferências, segurança dos dados e atualização do aplicativo.') }<div class="dashboard-grid"><section class="card panel"><div class="panel-head"><h2>Identificação</h2></div><label class="muted">Responsável<input class="control" style="width:100%;margin-top:6px" id="cfgResponsible" value="${esc(state.settings.responsible||APP_META.responsible)}"></label><br><button class="btn primary" id="saveConfig">Salvar alterações</button></section><section class="card panel"><div class="panel-head"><h2>Dados</h2></div><p class="muted">O aplicativo usa IndexedDB no navegador para manter os registros neste dispositivo.</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" id="backupBtn">Fazer backup</button><label class="btn ghost">Restaurar backup<input type="file" id="restoreFile" accept="application/json" hidden></label></div></section><section class="card panel"><div class="panel-head"><h2>Backup na nuvem — Supabase</h2></div><p class="muted">Os registros continuam neste dispositivo até você entrar e sincronizar. A sincronização envia os dados locais e baixa somente registros ausentes; não apaga registros na nuvem.</p><div id="cloudStatus" class="muted" style="margin:8px 0">Verificando sessão...</div><div id="cloudLoginFields"><label class="muted">E-mail do Supabase<input class="control" style="width:100%;margin-top:6px" type="email" id="cloudEmail" autocomplete="username" placeholder="seu e-mail"></label><br><label class="muted">Senha<input class="control" style="width:100%;margin-top:6px" type="password" id="cloudPassword" autocomplete="current-password" placeholder="Senha do usuário Supabase"></label><br><button class="btn primary" id="cloudLogin">Entrar no Supabase</button></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn primary" id="cloudSync">Sincronizar agora</button><button class="btn ghost" id="cloudLogout">Sair da conta</button></div><small class="muted">Importante: mantenha backups locais. Se houver conflito na mesma chave, a cópia local prevalece nesta versão.</small></section><section class="card panel"><div class="panel-head"><h2>Atualizações</h2><span id="updateStatus" class="muted">Versão atual: V6.35.0</span></div><p class="muted">Verifique se existe uma nova versão publicada e atualize sem apagar seus registros locais.</p><button class="btn primary" id="checkUpdate">Verificar atualização</button></section></section></div>`}
+function config(){return `${pageHead('Configurações','Preferências, segurança dos dados e atualização do aplicativo.') }<div class="dashboard-grid"><section class="card panel"><div class="panel-head"><h2>Identificação</h2></div><label class="muted">Responsável<input class="control" style="width:100%;margin-top:6px" id="cfgResponsible" value="${esc(state.settings.responsible||APP_META.responsible)}"></label><br><button class="btn primary" id="saveConfig">Salvar alterações</button></section><section class="card panel"><div class="panel-head"><h2>Dados</h2></div><p class="muted">O aplicativo usa IndexedDB no navegador para manter os registros neste dispositivo.</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost" id="backupBtn">Fazer backup</button><label class="btn ghost">Restaurar backup<input type="file" id="restoreFile" accept="application/json" hidden></label></div></section><section class="card panel"><div class="panel-head"><h2>Backup na nuvem — Supabase</h2></div><p class="muted">Os registros continuam neste dispositivo até você entrar e sincronizar. A sincronização envia os dados locais e baixa somente registros ausentes; não apaga registros na nuvem.</p><div id="cloudStatus" class="muted" style="margin:8px 0">Verificando sessão...</div><div id="cloudLoginFields"><label class="muted">E-mail do Supabase<input class="control" style="width:100%;margin-top:6px" type="email" id="cloudEmail" autocomplete="username" placeholder="seu e-mail"></label><br><label class="muted">Senha<input class="control" style="width:100%;margin-top:6px" type="password" id="cloudPassword" autocomplete="current-password" placeholder="Senha do usuário Supabase"></label><br><button class="btn primary" id="cloudLogin">Entrar no Supabase</button></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn primary" id="cloudSync">Sincronizar agora</button><button class="btn ghost" id="cloudLogout">Sair da conta</button></div><small class="muted">Importante: mantenha backups locais. Se houver conflito na mesma chave, a cópia local prevalece nesta versão.</small></section><section class="card panel"><div class="panel-head"><h2>Atualizações</h2><span id="updateStatus" class="muted">Versão atual: V6.36.0</span></div><p class="muted">Verifique se existe uma nova versão publicada e atualize sem apagar seus registros locais.</p><button class="btn primary" id="checkUpdate">Verificar atualização</button></section></section></div>`}
 
 // Delegação de eventos da tela atual: não é necessário reanexar listeners após cada renderização.
 document.addEventListener('change',async e=>{if(e.target.classList.contains('fTeacherEntry')&&e.target.value.trim()==='Professor não identificado'){const status=$('#fStatus');if(status)status.value='Professor não identificado';const notes=$('#fNotes');if(notes&&!notes.value.trim())notes.value='Professor não identificado; registro mantido somente por sala e horário, sem vínculo com docente.';}if(e.target.id==='fStatus'&&e.target.value==='Professor não identificado'){const teacher=$('#fTeacher');if(teacher)teacher.value='';const extras=$('#extraTeachers');if(extras)extras.innerHTML='';const notes=$('#fNotes');if(notes&&!notes.value.trim())notes.value='Professor já estava ministrando a aula quando a fiscalização chegou; não foi possível identificar o nome. Este registro não será vinculado à ficha de nenhum professor.';}if(e.target.id==='fTargetRoom'){const id=$('#inspectionId')?.value;const x=state.schedule.find(r=>String(r.id)===String(id));if(x){const c=roomProgress(x).checks.find(c=>c.room===e.target.value);if(c){$('#fStatus').value=c.status||'';const savedTeachers=String(c.presentTeacher||'').split(/\s*\/\s*|\s*;\s*|\s*\|\s*|\s*\n\s*/).map(v=>v.trim()).filter(Boolean);$('#fTeacher').value=savedTeachers[0]||'';$('#extraTeachers').innerHTML='';savedTeachers.slice(1).forEach(name=>{const wrap=$('#extraTeachers');const row=document.createElement('div');row.className='extra-teacher-row';row.style.cssText='display:flex;gap:6px;align-items:end;margin-top:6px';const label=document.createElement('label');label.style.flex='1';label.textContent='Outro professor presente';const input=document.createElement('input');input.className='control fTeacherEntry';input.setAttribute('list','teacherList');input.setAttribute('autocomplete','off');input.value=name;input.placeholder='Nome do professor';label.appendChild(input);const remove=document.createElement('button');remove.type='button';remove.className='btn ghost small danger';remove.textContent='Remover';remove.addEventListener('click',()=>row.remove());row.append(label,remove);wrap.appendChild(row);});$('#fRoom').value=c.presentRoom||c.room||'';$('#fChecked').value=c.checkedTime||'';$('#fStart').value=c.realStart||'';$('#fEnd').value=c.realEnd||'';$('#fNotes').value=c.notes||'';}}return;}if(e.target.id==='rondaDate'||e.target.id==='scaleDate'){state.date=e.target.value;await ensureUnregisteredRooms(state.date);await reload();render()}if(e.target.id==='historyMonth'){state.historyMonth=e.target.value;render()}if(e.target.id==='historyStatus'){state.historyStatus=e.target.value;render()}if(e.target.id==='reportMonth'){state.date=e.target.value+'-01';render()}if(e.target.id==='dailyReportDate'){state.date=e.target.value||todayISO();render()}if(e.target.id==='dailyStatusFilter'){state.dailyFilter=e.target.value;render()}if(e.target.id==='restoreFile'){await restoreBackup(e.target.files?.[0])}});
